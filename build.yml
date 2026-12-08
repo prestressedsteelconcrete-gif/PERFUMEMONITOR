@@ -1,0 +1,172 @@
+name: Build Perfume Monitor by Avash (Windows x64 EXE)
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-exe:
+    name: Build & Verify Windows x64 Executable
+    runs-on: windows-latest
+
+    steps:
+      - name: 1. Checkout project files
+        uses: actions/checkout@v4
+
+      - name: 2. Verify required project files exist at repository root
+        shell: pwsh
+        run: |
+          $required = @('package.json', 'server.js', 'scraper.js', 'public/index.html')
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              Write-Error "Missing required file '$file' at repository root. Make sure you uploaded the contents INSIDE the extracted folder directly to the GitHub repository root (not wrapped inside an extra subfolder)."
+              exit 1
+            }
+          }
+          Write-Host "All required source and UI files verified."
+
+      - name: 3. Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 4. Install dependencies
+        shell: pwsh
+        run: |
+          npm install --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "npm install failed with exit code $LASTEXITCODE"
+            exit 1
+          }
+
+      - name: 5. Syntax-check server and scraper
+        shell: pwsh
+        run: |
+          node --check server.js
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node --check scraper.js
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "JavaScript syntax check passed."
+
+      - name: 6. Compile standalone Windows x64 EXE
+        shell: pwsh
+        run: |
+          npm run build:exe
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "EXE compilation failed with exit code $LASTEXITCODE"
+            exit 1
+          }
+          if (-not (Test-Path "Perfume-Monitor-By-Avash.exe")) {
+            Write-Error "Perfume-Monitor-By-Avash.exe was not generated."
+            exit 1
+          }
+
+      - name: 7. Verify PE header, 64-bit architecture & file size
+        shell: pwsh
+        run: |
+          $exePath = Resolve-Path "Perfume-Monitor-By-Avash.exe"
+          $info = Get-Item $exePath
+          $sizeMB = [math]::Round($info.Length / 1MB, 2)
+          Write-Host "Executable: $($info.Name) ($sizeMB MB)"
+
+          if ($info.Length -lt 15MB) {
+            Write-Error "EXE file size ($sizeMB MB) is unexpectedly small for a standalone Node.js executable."
+            exit 1
+          }
+
+          $bytes = [System.IO.File]::ReadAllBytes($exePath)
+          if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            Write-Error "Invalid DOS header: missing 'MZ' signature."
+            exit 1
+          }
+
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0x00 -or $bytes[$peOffset + 3] -ne 0x00) {
+            Write-Error "Invalid PE signature at offset $peOffset."
+            exit 1
+          }
+
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x8664) {
+            Write-Error ("Expected x64 machine type 0x8664, got 0x{0:X4}" -f $machine)
+            exit 1
+          }
+
+          $optMagic = [BitConverter]::ToUInt16($bytes, $peOffset + 24)
+          if ($optMagic -ne 0x020B) {
+            Write-Error ("Expected PE32+ (64-bit) magic 0x020B, got 0x{0:X4}" -f $optMagic)
+            exit 1
+          }
+
+          $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash
+          Write-Host "PE Header Verified: MZ -> PE | Architecture: Windows x64 (0x8664 / PE32+)"
+          Write-Host "SHA256: $hash"
+
+      - name: 8. Standalone Windows runtime smoke test (no Node or source files)
+        shell: pwsh
+        run: |
+          $testDir = Join-Path $env:RUNNER_TEMP "exe-smoke-test"
+          if (Test-Path $testDir) { Remove-Item -Recurse -Force $testDir }
+          New-Item -ItemType Directory -Path $testDir | Out-Null
+
+          # Copy ONLY the standalone EXE into an empty folder to prove zero external dependencies
+          Copy-Item "Perfume-Monitor-By-Avash.exe" -Destination $testDir
+          $standaloneExe = Join-Path $testDir "Perfume-Monitor-By-Avash.exe"
+
+          $env:NO_OPEN = "1"
+          $env:PORT = "3456"
+          $proc = Start-Process -FilePath $standaloneExe -WorkingDirectory $testDir -PassThru -NoNewWindow
+
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 500
+              if ($proc.HasExited) {
+                Write-Error "Standalone EXE exited prematurely with code $($proc.ExitCode)"
+                exit 1
+              }
+              try {
+                $apiResp = Invoke-RestMethod -Uri "http://127.0.0.1:3456/api/data" -TimeoutSec 2
+                if ($apiResp.stores.Count -ge 3) {
+                  $ready = $true
+                  break
+                }
+              } catch {
+                # Server still starting
+              }
+            }
+
+            if (-not $ready) {
+              Write-Error "Standalone EXE did not respond on http://127.0.0.1:3456/api/data within 15 seconds."
+              exit 1
+            }
+
+            $htmlResp = Invoke-WebRequest -Uri "http://127.0.0.1:3456/" -UseBasicParsing -TimeoutSec 5
+            if ($htmlResp.StatusCode -ne 200 -or $htmlResp.Content -notmatch "Perfume Monitor") {
+              Write-Error "UI root page failed verification (status $($htmlResp.StatusCode))."
+              exit 1
+            }
+
+            if (-not (Test-Path (Join-Path $testDir "data"))) {
+              Write-Error "Standalone EXE did not initialize local data directory next to executable."
+              exit 1
+            }
+
+            Write-Host "Runtime Smoke Test PASSED: Standalone EXE booted cleanly, served UI (HTTP 200) and API ($($apiResp.stores.Count) configured stores) without Node.js or external files."
+          }
+          finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+            }
+          }
+
+      - name: 9. Upload downloadable Windows x64 EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Perfume-Monitor-By-Avash-Windows-x64
+          path: Perfume-Monitor-By-Avash.exe
+          if-no-files-found: error
+          retention-days: 90

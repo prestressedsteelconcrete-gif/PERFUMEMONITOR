@@ -1,0 +1,26 @@
+{
+  "name": "perfume-monitor-by-avash",
+  "version": "2.2.0",
+  "description": "Real-time Bangladesh Perfume Price Comparison, Store Stock Tracker & Change Monitor by Avash",
+  "main": "server.js",
+  "bin": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "build:exe": "pkg . --target node20-win-x64 --output Perfume-Monitor-By-Avash.exe --compress GZip"
+  },
+  "pkg": {
+    "scripts": [
+      "scraper.js"
+    ],
+    "assets": [
+      "public/**/*"
+    ]
+  },
+  "dependencies": {
+    "cheerio": "1.0.0-rc.10",
+    "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "@yao-pkg/pkg": "^5.16.1"
+  }
+}
